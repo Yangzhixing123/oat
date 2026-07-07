@@ -311,7 +311,8 @@ class TrainPolicyWorkspace(BaseWorkspace):
 
                 # action prediction eval
                 if self.epoch % cfg.training.sample_every == 0:
-                    loss_info = torch.zeros(2, device=device)   # [total loss, total batch_size]
+                    loss_info = torch.zeros(6, device=device)
+                    policy_gripper_dim = getattr(accelerator.unwrap_model(policy), 'gripper_dim', 1)
                     with torch.inference_mode():
                         with tqdm.tqdm(
                             val_dataloader, 
@@ -330,12 +331,30 @@ class TrainPolicyWorkspace(BaseWorkspace):
                                 gt_action = batch['action']     # [B, Ta, Da]
                                 result = policy.predict_action(obs_dict)
                                 pred_action = result['action_pred']  # [B, Ta, Da]
-                                mse = F.mse_loss(pred_action, gt_action).item()
+
+                                err = pred_action - gt_action
+                                mse = err.square().mean().item()
+                                cont_dim = gt_action.shape[-1] - policy_gripper_dim
+                                cont_mse = err[..., :cont_dim].square().mean().item()
+                                gripper_mse = err[..., cont_dim:].square().mean().item()
+
+                                pred_gripper = pred_action[..., cont_dim:]
+                                gt_gripper = gt_action[..., cont_dim:]
+                                gripper_sign_acc = (
+                                    torch.sign(pred_gripper) == torch.sign(gt_gripper)
+                                ).float().mean().item()
+                                gripper_openclose_acc = (
+                                    (pred_gripper > 0) == (gt_gripper > 0)
+                                ).float().mean().item()
 
                                 # log loss
                                 batch_size = batch['action'].shape[0]
                                 loss_info[0] += mse * batch_size
-                                loss_info[1] += batch_size
+                                loss_info[1] += cont_mse * batch_size
+                                loss_info[2] += gripper_mse * batch_size
+                                loss_info[3] += gripper_sign_acc * batch_size
+                                loss_info[4] += gripper_openclose_acc * batch_size
+                                loss_info[5] += batch_size
 
                                 # early stop if reach max samples
                                 if (cfg.training.max_reconst_steps is not None) \
@@ -347,7 +366,12 @@ class TrainPolicyWorkspace(BaseWorkspace):
                     loss_info = accelerator.reduce(loss_info, reduction='sum')
                     accelerator.wait_for_everyone()
                     if accelerator.is_main_process:
-                        step_log['test_reconst_mse'] = (loss_info[0] / loss_info[1]).item()
+                        num_samples = loss_info[5]
+                        step_log['test_reconst_mse'] = (loss_info[0] / num_samples).item()
+                        step_log['test_reconst_cont_mse'] = (loss_info[1] / num_samples).item()
+                        step_log['test_reconst_gripper_mse'] = (loss_info[2] / num_samples).item()
+                        step_log['test_reconst_gripper_sign_acc'] = (loss_info[3] / num_samples).item()
+                        step_log['test_reconst_gripper_openclose_acc'] = (loss_info[4] / num_samples).item()
 
                 # checkpoint
                 if accelerator.is_main_process and (self.epoch % cfg.training.checkpoint_every) == 0:

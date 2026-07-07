@@ -1,4 +1,5 @@
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from typing import Dict, Optional, Tuple
 
@@ -245,3 +246,185 @@ class OATPolicy(BasePolicy):
             action_tokens[:, 1:].reshape(-1)    # (B*T,)
         )
         return loss
+
+
+class GripperAwareOATPolicy(OATPolicy):
+    """OAT policy with arm tokens and a separate gripper classifier.
+
+    The action tokenizer is expected to tokenize only the arm dimensions, e.g.
+    ArmOATTok. The final action dimension is predicted by a BCE head from the
+    observation features, which keeps gripper timing out of the FSQ token space.
+    """
+
+    def __init__(
+        self,
+        shape_meta: Dict,
+        obs_encoder: BaseObservationEncoder,
+        action_tokenizer: OATTok,
+        n_action_steps: int,
+        n_obs_steps: int,
+        embed_dim: int = 512,
+        n_layers: int = 8,
+        n_heads: int = 8,
+        dropout: float = 0.1,
+        temperature: float = 1.0,
+        topk: int = 10,
+        gripper_dim: int = 1,
+        gripper_loss_weight: float = 1.0,
+    ):
+        super().__init__(
+            shape_meta=shape_meta,
+            obs_encoder=obs_encoder,
+            action_tokenizer=action_tokenizer,
+            n_action_steps=n_action_steps,
+            n_obs_steps=n_obs_steps,
+            embed_dim=embed_dim,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            dropout=dropout,
+            temperature=temperature,
+            topk=topk,
+        )
+
+        self.gripper_dim = gripper_dim
+        self.arm_dim = self.action_dim - self.gripper_dim
+        self.horizon = self.action_tokenizer.decoder.sample_horizon
+        self.gripper_loss_weight = gripper_loss_weight
+
+        tok_action_dim = self.action_tokenizer.decoder.sample_dim
+        assert tok_action_dim == self.arm_dim, (
+            f"GripperAwareOATPolicy expects an arm-only tokenizer with "
+            f"sample_dim={self.arm_dim}, got {tok_action_dim}"
+        )
+
+        self.gripper_head = nn.Sequential(
+            nn.Linear(self.n_obs_steps * self.obs_feature_dim, embed_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(embed_dim, self.horizon * self.gripper_dim),
+        )
+
+        num_grip_params = sum(p.numel() for p in self.gripper_head.parameters())
+        print(
+            f"  grip head: {num_grip_params/1e6:.1f}M "
+            f"({self.gripper_loss_weight:g}x BCE)"
+        )
+
+    def get_optimizer(
+        self,
+        policy_lr: float,
+        obs_enc_lr: float,
+        weight_decay: float,
+        betas: Tuple[float, float],
+    ) -> torch.optim.Optimizer:
+        encoder_decay_params = []
+        encoder_nodecay_params = []
+        for _, param in self.obs_encoder.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.dim() >= 2:
+                encoder_decay_params.append(param)
+            else:
+                encoder_nodecay_params.append(param)
+
+        policy_decay_params = []
+        policy_nodecay_params = []
+        for module in (self.model, self.gripper_head):
+            for _, param in module.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if param.dim() >= 2:
+                    policy_decay_params.append(param)
+                else:
+                    policy_nodecay_params.append(param)
+
+        optim_groups = [
+            {'params': policy_decay_params, 'lr': policy_lr, 'weight_decay': weight_decay},
+            {'params': policy_nodecay_params, 'lr': policy_lr, 'weight_decay': 0.0},
+            {'params': encoder_decay_params, 'lr': obs_enc_lr, 'weight_decay': weight_decay},
+            {'params': encoder_nodecay_params, 'lr': obs_enc_lr, 'weight_decay': 0.0},
+        ]
+        return torch.optim.AdamW(optim_groups, betas=betas)
+
+    def _predict_gripper_logits(self, features: torch.Tensor) -> torch.Tensor:
+        B = features.shape[0]
+        x = features.reshape(B, -1)
+        logits = self.gripper_head(x)
+        return logits.view(B, self.horizon, self.gripper_dim)
+
+    def predict_action(
+        self,
+        obs_dict: Dict[str, torch.Tensor],
+        use_k_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        topk: Optional[int] = None,
+    ) -> Dict[str, torch.Tensor]:
+        if use_k_tokens is None:
+            use_k_tokens = self.max_seq_len
+        else:
+            use_k_tokens = min(use_k_tokens, self.max_seq_len)
+        if temperature is None:
+            temperature = self.temperature
+        if topk is None:
+            topk = self.topk
+
+        features = self.obs_encoder(obs_dict)
+        B = features.shape[0]
+
+        action_tokens = torch.full(
+            (B, 1), self.bos_id,
+            dtype=torch.long, device=self.device,
+        )
+        action_tokens = self.model.generate(
+            action_tokens,
+            cond=features,
+            max_new_tokens=use_k_tokens,
+            temperature=temperature,
+            top_k=topk,
+        )[:, 1:]
+
+        with torch.inference_mode():
+            arm_pred = self.action_tokenizer.detokenize(tokens=action_tokens)
+
+        gripper_logits = self._predict_gripper_logits(features)
+        gripper_pred = torch.where(
+            gripper_logits >= 0,
+            torch.ones_like(gripper_logits),
+            -torch.ones_like(gripper_logits),
+        )
+        action_pred = torch.cat([arm_pred, gripper_pred], dim=-1)
+
+        return {
+            'action': action_pred[:, :self.n_action_steps],
+            'action_pred': action_pred,
+            'arm_pred': arm_pred,
+            'gripper_logits': gripper_logits,
+        }
+
+    def forward(self, batch) -> torch.Tensor:
+        with torch.inference_mode():
+            action_tokens = self.action_tokenizer.tokenize(batch['action'])
+
+        B = batch['action'].shape[0]
+        device = batch['action'].device
+        features = self.obs_encoder(batch['obs'])
+
+        action_tokens = torch.cat([
+            torch.full((B, 1), self.bos_id, dtype=torch.long, device=device),
+            action_tokens,
+        ], dim=1)
+
+        logits = self.model(action_tokens[:, :-1], cond=features)
+        vocab_size = logits.size(-1)
+        token_loss = F.cross_entropy(
+            logits.reshape(-1, vocab_size),
+            action_tokens[:, 1:].reshape(-1),
+        )
+
+        gripper_logits = self._predict_gripper_logits(features)
+        gripper_target = (batch['action'][..., -self.gripper_dim:] > 0).float()
+        gripper_loss = F.binary_cross_entropy_with_logits(
+            gripper_logits,
+            gripper_target,
+        )
+        return token_loss + self.gripper_loss_weight * gripper_loss

@@ -294,7 +294,7 @@ class TrainOATTokWorkspace(BaseWorkspace):
 
                 # reconstruction eval
                 if self.epoch % cfg.training.sample_every == 0:
-                    loss_info = torch.zeros(2, device=device)   # [total loss, total batch_size]
+                    loss_info = torch.zeros(7, device=device)
                     with torch.inference_mode():
                         with tqdm.tqdm(
                             val_dataloader, 
@@ -311,12 +311,35 @@ class TrainOATTokWorkspace(BaseWorkspace):
                                 # reconstruction
                                 samples = batch['action']
                                 reconst_samples = tokenizer.autoencode(samples=samples)
-                                mse = F.mse_loss(reconst_samples, samples).item()
+                                target_samples = samples[..., :reconst_samples.shape[-1]]
+                                mse = F.mse_loss(reconst_samples, target_samples).item()
 
                                 # log loss
                                 batch_size = samples.shape[0]
                                 loss_info[0] += mse * batch_size
                                 loss_info[1] += batch_size
+
+                                if reconst_samples.shape[-1] == samples.shape[-1]:
+                                    gripper_dim = 1
+                                    cont_dim = samples.shape[-1] - gripper_dim
+                                    err = reconst_samples - samples
+                                    cont_mse = err[..., :cont_dim].square().mean().item()
+                                    gripper_mse = err[..., cont_dim:].square().mean().item()
+
+                                    pred_gripper = reconst_samples[..., cont_dim:]
+                                    gt_gripper = samples[..., cont_dim:]
+                                    gripper_sign_acc = (
+                                        torch.sign(pred_gripper) == torch.sign(gt_gripper)
+                                    ).float().mean().item()
+                                    gripper_openclose_acc = (
+                                        (pred_gripper > 0) == (gt_gripper > 0)
+                                    ).float().mean().item()
+
+                                    loss_info[2] += cont_mse * batch_size
+                                    loss_info[3] += gripper_mse * batch_size
+                                    loss_info[4] += gripper_sign_acc * batch_size
+                                    loss_info[5] += gripper_openclose_acc * batch_size
+                                    loss_info[6] += batch_size
 
                                 # early stop if reach max samples
                                 if (cfg.training.max_reconst_steps is not None) \
@@ -329,6 +352,20 @@ class TrainOATTokWorkspace(BaseWorkspace):
                     accelerator.wait_for_everyone()
                     if accelerator.is_main_process:
                         step_log['test_reconst_mse'] = (loss_info[0] / loss_info[1]).item()
+                        if loss_info[6] > 0:
+                            num_full_samples = loss_info[6]
+                            step_log['test_reconst_cont_mse'] = (
+                                loss_info[2] / num_full_samples
+                            ).item()
+                            step_log['test_reconst_gripper_mse'] = (
+                                loss_info[3] / num_full_samples
+                            ).item()
+                            step_log['test_reconst_gripper_sign_acc'] = (
+                                loss_info[4] / num_full_samples
+                            ).item()
+                            step_log['test_reconst_gripper_openclose_acc'] = (
+                                loss_info[5] / num_full_samples
+                            ).item()
 
                 # checkpoint
                 if accelerator.is_main_process and (self.epoch % cfg.training.checkpoint_every) == 0:

@@ -141,3 +141,82 @@ class OATTok(BaseTokenizer):
         latents = self.quantizer.indices_to_embedding(tokens)
         samples = self.decode(latents, eval_keep_k=token_lens)
         return samples
+
+
+class ArmOATTok(OATTok):
+    """OAT tokenizer for the continuous arm dimensions only.
+
+    The input dataset still contains the full action vector. This tokenizer
+    consumes only the leading arm dimensions and leaves gripper prediction to a
+    policy-side head.
+    """
+
+    def __init__(
+        self,
+        encoder: RegisterEncoder,
+        decoder: SinglePassDecoder,
+        quantizer: FSQ,
+        gripper_dim: int = 1,
+    ):
+        super().__init__(
+            encoder=encoder,
+            decoder=decoder,
+            quantizer=quantizer,
+        )
+        self.gripper_dim = gripper_dim
+        self.arm_dim = self.decoder.sample_dim
+
+    def _normalize_arm(self, samples: torch.Tensor) -> torch.Tensor:
+        nsamples = self.normalizer['action'].normalize(samples)
+        return nsamples[..., :self.arm_dim]
+
+    def _unnormalize_arm(self, narm: torch.Tensor) -> torch.Tensor:
+        if self.gripper_dim <= 0:
+            return self.normalizer['action'].unnormalize(narm)
+
+        pad = torch.zeros(
+            *narm.shape[:-1],
+            self.gripper_dim,
+            dtype=narm.dtype,
+            device=narm.device,
+        )
+        full = torch.cat([narm, pad], dim=-1)
+        return self.normalizer['action'].unnormalize(full)[..., :self.arm_dim]
+
+    def forward(self, batch) -> torch.Tensor:
+        samples = batch['action']
+
+        # normalize arm dimensions only
+        narm = self._normalize_arm(samples)
+
+        # encode & quantize
+        latents = self.encoder(narm)
+        latents, _ = self.quantizer(latents)
+
+        # decode normalized arm samples
+        nrecons = self.decoder(latents)
+        loss = F.mse_loss(nrecons, narm)
+        return loss
+
+    def encode(self, samples: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # samples: (B, T, full_action_dim)
+        narm = self._normalize_arm(samples)
+        latents = self.encoder(narm)
+        latents, tokens = self.quantizer(latents)
+        return latents, tokens
+
+    def decode(
+        self,
+        latents: torch.Tensor,
+        eval_keep_k: Optional[List[int]] = None,
+    ) -> torch.Tensor:
+        # latents: (B, T', encoder_emb_dim)
+        if eval_keep_k is None:
+            eval_keep_k = [latents.shape[1]] * latents.shape[0]
+
+        assert all([k <= self.latent_horizon for k in eval_keep_k]), \
+            f"All eval_keep_k must be <= {self.latent_horizon}"
+
+        # decode - returns normalized arm samples
+        narm = self.decoder(latents, eval_keep_k=eval_keep_k)
+        return self._unnormalize_arm(narm)
