@@ -268,7 +268,10 @@ class TrainPolicyWorkspace(BaseWorkspace):
                 # run policy rollout
                 if not lazy_eval:
                     accelerator.wait_for_everyone()
-                    if accelerator.is_main_process and (self.epoch % cfg.training.rollout_every) == 0:
+                    rollout_start_epoch = getattr(cfg.training, 'rollout_start_epoch', 0)
+                    if accelerator.is_main_process \
+                            and self.epoch >= rollout_start_epoch \
+                            and (self.epoch % cfg.training.rollout_every) == 0:
                         runner_log = env_runner.run(policy)
                         step_log.update(runner_log)
                     accelerator.wait_for_everyone()

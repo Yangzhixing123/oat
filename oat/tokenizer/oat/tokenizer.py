@@ -38,6 +38,13 @@ class OATTok(BaseTokenizer):
         self.quantizer = quantizer
         self.normalizer = LinearNormalizer()
         self.latent_horizon = self.decoder.latent_horizon
+        self.token_seq_len = (
+            getattr(self.quantizer, "token_seq_len", None)
+            or self.latent_horizon * getattr(self.quantizer, "num_stages", 1)
+        )
+
+    def _token_lens_to_eval_keep_k(self, token_lens: List[int]) -> List[int]:
+        return [min(token_len, self.latent_horizon) for token_len in token_lens]
 
     def get_optimizer(
         self, 
@@ -120,24 +127,41 @@ class OATTok(BaseTokenizer):
 
     def detokenize(self, 
         tokens: Union[torch.Tensor, List[List[int]]],
+        token_lens: Optional[List[int]] = None,
     ) -> torch.Tensor:
         # tokens: (B, T') or list of list of int
         
         # standardize
         if isinstance(tokens, list):
-            token_lens = [t.shape[1] for t in tokens]
-            tokens = torch.cat([
-                pad_token_seq(t, self.latent_horizon)
-                for t in tokens
-            ], dim=0)
+            rows = []
+            inferred_lens = []
+            for token_row in tokens:
+                if isinstance(token_row, torch.Tensor):
+                    row = token_row
+                    if row.ndim == 2:
+                        assert row.shape[0] == 1, "List tensor entries must have batch size 1."
+                        row = row.squeeze(0)
+                else:
+                    row = torch.tensor(token_row, dtype=torch.long)
+                if row.shape[-1] > self.token_seq_len:
+                    raise ValueError(f"Expected at most {self.token_seq_len} tokens, got {row.shape[-1]}.")
+                inferred_lens.append(row.shape[-1])
+                rows.append(pad_token_seq(row.unsqueeze(0), self.token_seq_len))
+            token_lens = inferred_lens if token_lens is None else token_lens
+            tokens = torch.cat(rows, dim=0)
         elif isinstance(tokens, torch.Tensor):
-            token_lens = [tokens.shape[1]] * tokens.shape[0]
-            if tokens.shape[-1] < self.latent_horizon:
-                tokens = pad_token_seq(tokens, self.latent_horizon)
+            if tokens.ndim == 1:
+                tokens = tokens.unsqueeze(0)
+            token_lens = [tokens.shape[1]] * tokens.shape[0] if token_lens is None else token_lens
+            if tokens.shape[-1] > self.token_seq_len:
+                raise ValueError(f"Expected at most {self.token_seq_len} tokens, got {tokens.shape[-1]}.")
+            if tokens.shape[-1] < self.token_seq_len:
+                tokens = pad_token_seq(tokens, self.token_seq_len)
         else:
             raise ValueError(f'Unknown token type {type(tokens)}')
 
         # codebook lookup & decode
-        latents = self.quantizer.indices_to_embedding(tokens)
-        samples = self.decode(latents, eval_keep_k=token_lens)
+        latents = self.quantizer.indices_to_embedding(tokens, token_lens=token_lens)
+        eval_keep_k = self._token_lens_to_eval_keep_k(token_lens)
+        samples = self.decode(latents, eval_keep_k=eval_keep_k)
         return samples

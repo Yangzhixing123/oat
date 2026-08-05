@@ -160,6 +160,7 @@ class FSQ(nn.Module):
     def indices_to_embedding(
         self,
         indices: Tensor,
+        token_lens: Optional[List[int]] = None,
     ) -> Tensor:
         """Inverse of `codes_to_indices`."""
         indices = rearrange(indices, "... -> ... 1")
